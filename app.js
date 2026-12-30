@@ -282,7 +282,76 @@
   const snowFxCanvas = document.getElementById("snowFxCanvas");
   const snowFxCtx = snowFxCanvas.getContext("2d");
 
-  // Load the storybook winter tree artwork + build top-feathered version for seamless sky pan
+  // =========================================================
+  // 4b. Pre-Baked Glow Sprites & Offscreen Caches (Zero per-frame gradients or live blur!)
+  // =========================================================
+  function createGlowSprite(innerColor, midColor, outerColor, size = 64) {
+    const c = document.createElement("canvas");
+    c.width = size;
+    c.height = size;
+    const gctx = c.getContext("2d");
+    const half = size * 0.5;
+    const g = gctx.createRadialGradient(half, half, 0.5, half, half, half);
+    g.addColorStop(0, innerColor);
+    g.addColorStop(0.28, midColor);
+    g.addColorStop(0.62, outerColor);
+    g.addColorStop(1, "rgba(0, 0, 0, 0)");
+    gctx.fillStyle = g;
+    gctx.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  // Reusable GPU-friendly glow orb sprites (replaces thousands of createRadialGradient calls per frame!)
+  const GLOW_SPRITES = {
+    bulb: createGlowSprite("rgba(255,252,232,0.96)", "#ffe296", "rgba(255,168,218,0.26)", 64),
+    gold: createGlowSprite("#ffffff", "#ffe28a", "rgba(255,184,108,0.24)", 48),
+    pink: createGlowSprite("#ffffff", "#ff6ab8", "rgba(255,134,210,0.24)", 48),
+    rose: createGlowSprite("#ffffff", "#ffbee4", "rgba(255,152,216,0.22)", 48),
+    lavender: createGlowSprite("#ffffff", "#d49eff", "rgba(180,130,255,0.22)", 48),
+    white: createGlowSprite("#ffffff", "#fff9e6", "rgba(255,236,210,0.2)", 48),
+    moonHalo: createGlowSprite("rgba(255,194,236,0.34)", "rgba(255,176,226,0.16)", "rgba(160,110,255,0.04)", 128),
+    starHalo: createGlowSprite("rgba(255,250,200,0.72)", "rgba(255,212,118,0.3)", "rgba(255,170,210,0.06)", 96),
+    auroraA: createGlowSprite("rgba(255,130,212,0.22)", "rgba(255,120,204,0.09)", "rgba(0,0,0,0)", 128),
+    auroraB: createGlowSprite("rgba(155,108,255,0.2)", "rgba(145,102,255,0.08)", "rgba(0,0,0,0)", 128),
+  };
+
+  function getSparkSprite(hex) {
+    if (hex === "#ffe28a" || hex === "#ffe69b" || hex === "#ffd278" || hex === "#ffe49e" || hex === "#ffe8a3" || hex === "#ffe496" || hex === "#ffb86c") {
+      return GLOW_SPRITES.gold;
+    }
+    if (hex === "#ff6ab8" || hex === "#ff66b8" || hex === "#ff7ca8" || hex === "#ff84cc") {
+      return GLOW_SPRITES.pink;
+    }
+    if (hex === "#d49eff" || hex === "#f5e6ff") {
+      return GLOW_SPRITES.lavender;
+    }
+    if (hex === "#ffc2e4" || hex === "#ffbee4" || hex === "#ffb8e2") {
+      return GLOW_SPRITES.rose;
+    }
+    return GLOW_SPRITES.white;
+  }
+
+  // Pre-baked soft powdery brush stamp for zero-allocation snow erasing
+  const snowBrushCanvas = document.createElement("canvas");
+  snowBrushCanvas.width = 64;
+  snowBrushCanvas.height = 64;
+  (() => {
+    const bc = snowBrushCanvas.getContext("2d");
+    const g = bc.createRadialGradient(32, 32, 13, 32, 32, 30);
+    g.addColorStop(0, "rgba(0,0,0,1)");
+    g.addColorStop(0.74, "rgba(0,0,0,0.88)");
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    bc.fillStyle = g;
+    bc.fillRect(0, 0, 64, 64);
+  })();
+
+  // Cached full-viewport sharp, blurred (bokeh), and top-feathered scene canvases
+  const sharpSceneCache = document.createElement("canvas");
+  const bokehSceneCache = document.createElement("canvas");
+  const featheredSceneCache = document.createElement("canvas");
+  let cachesReady = false;
+
+  // Load the storybook winter tree artwork + build pre-rendered caches on load
   const sceneImg = new Image();
   const featheredSceneCanvas = document.createElement("canvas");
   let sceneImgReady = false;
@@ -296,7 +365,6 @@
       featheredSceneCanvas.height = ih;
       const fc = featheredSceneCanvas.getContext("2d");
       fc.drawImage(sceneImg, 0, 0, iw, ih);
-      // Dissolve the top 16% of the artwork smoothly to 0% alpha (bottom 84% stays 100% opaque)
       fc.globalCompositeOperation = "destination-in";
       const maskGrad = fc.createLinearGradient(0, 0, 0, ih * 0.16);
       maskGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
@@ -324,8 +392,10 @@
 
   let width = 0;
   let height = 0;
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  // Cap main scene DPR at 1.5 for silky 60 FPS on high-DPI phones (cuts GPU pixel fill by ~44%)
+  let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
   let drawRect = { x: 0, y: 0, w: 0, h: 0 };
+  let bokehAlpha = 0; // Pre-baked depth-of-field blend during heart close-up zoom (zero CSS blur stutter!)
 
   const litSet = new Set();
   let finaleShown = false;
@@ -561,10 +631,68 @@
   // =========================================================
   // 6. Responsive Mobile-Safe Artwork & Overlay Layout
   // =========================================================
+  // Pre-bake sharp, blurred (bokeh), and feathered viewport layers ONCE on resize (eliminates live blur!)
+  function buildSceneCaches() {
+    if (!sceneImgReady || width <= 0 || height <= 0) {
+      cachesReady = false;
+      return;
+    }
+    const cw = Math.round(width * dpr);
+    const ch = Math.round(height * dpr);
+
+    // 1. Sharp full-viewport scene (with blurred side echoes baked in ONCE!)
+    sharpSceneCache.width = cw;
+    sharpSceneCache.height = ch;
+    const sc = sharpSceneCache.getContext("2d");
+    sc.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sc.clearRect(0, 0, width, height);
+    if (drawRect.x > 0 || drawRect.y > 0) {
+      sc.save();
+      const coverScale = Math.max(width / sceneImg.naturalWidth, height / sceneImg.naturalHeight);
+      const ew = sceneImg.naturalWidth * coverScale;
+      const eh = sceneImg.naturalHeight * coverScale;
+      sc.filter = "blur(16px) brightness(0.82)";
+      sc.drawImage(sceneImg, (width - ew) * 0.5, (height - eh) * 0.5, ew, eh);
+      sc.restore();
+    }
+    sc.drawImage(sceneImg, drawRect.x, drawRect.y, drawRect.w, drawRect.h);
+
+    // 2. Feathered scene for seamless sky pan
+    featheredSceneCache.width = cw;
+    featheredSceneCache.height = ch;
+    const fc = featheredSceneCache.getContext("2d");
+    fc.setTransform(dpr, 0, 0, dpr, 0, 0);
+    fc.clearRect(0, 0, width, height);
+    const srcFeather = featheredReady ? featheredSceneCanvas : sceneImg;
+    if (drawRect.x > 0 || drawRect.y > 0) {
+      fc.save();
+      const coverScale = Math.max(width / sceneImg.naturalWidth, height / sceneImg.naturalHeight);
+      const ew = sceneImg.naturalWidth * coverScale;
+      const eh = sceneImg.naturalHeight * coverScale;
+      fc.filter = "blur(16px) brightness(0.82)";
+      fc.drawImage(srcFeather, (width - ew) * 0.5, (height - eh) * 0.5, ew, eh);
+      fc.restore();
+    }
+    fc.drawImage(srcFeather, drawRect.x, drawRect.y, drawRect.w, drawRect.h);
+
+    // 3. Downscaled soft-bokeh scene for buttery 60fps depth-of-field crossfade during camera zoom!
+    const bw = Math.max(120, Math.round(width * 0.35));
+    const bh = Math.max(180, Math.round(height * 0.35));
+    bokehSceneCache.width = bw;
+    bokehSceneCache.height = bh;
+    const bc = bokehSceneCache.getContext("2d");
+    bc.clearRect(0, 0, bw, bh);
+    bc.filter = "blur(5px) brightness(0.56)";
+    bc.drawImage(sharpSceneCache, 0, 0, bw, bh);
+    bc.filter = "none";
+
+    cachesReady = true;
+  }
+
   function computeLayout() {
     width = appShell.clientWidth || window.innerWidth;
     height = appShell.clientHeight || window.innerHeight;
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
@@ -599,35 +727,36 @@
       };
     }
 
+    buildSceneCaches();
     buildSceneEntities();
     buildOrnamentsDOM();
   }
 
   function buildSceneEntities() {
     // Extended starry night sky stars (for the seamless sky above the tree during fireworks finale)
-    skyStars = Array.from({ length: 68 }, (_, i) => ({
+    skyStars = Array.from({ length: 58 }, (_, i) => ({
       x: Math.random() * width,
       y: Math.random() * height * 0.85,
-      r: i < 10 ? 2.6 + Math.random() * 2.8 : 0.7 + Math.random() * 1.4,
-      isCross: i < 10,
+      r: i < 9 ? 2.6 + Math.random() * 2.6 : 0.7 + Math.random() * 1.35,
+      isCross: i < 9,
       phase: Math.random() * Math.PI * 2,
-      speed: 1.0 + Math.random() * 1.9,
+      speed: 1.0 + Math.random() * 1.8,
     }));
 
-    const snowCount = Math.min(84, Math.max(46, Math.round(width * 0.16)));
+    const snowCount = Math.min(60, Math.max(38, Math.round(width * 0.13)));
     snowflakes = Array.from({ length: snowCount }, () => ({
       x: Math.random() * width,
       y: Math.random() * height,
-      r: 1.0 + Math.random() * 2.5,
-      vy: 14 + Math.random() * 24,
+      r: 1.0 + Math.random() * 2.4,
+      vy: 14 + Math.random() * 22,
       vx: -6 + Math.random() * 12,
       swayPhase: Math.random() * Math.PI * 2,
       swayAmp: 7 + Math.random() * 14,
-      alpha: 0.28 + Math.random() * 0.58,
+      alpha: 0.28 + Math.random() * 0.56,
     }));
 
     treeSparkles = [];
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 82; i++) {
       const ny = Math.pow(Math.random(), 0.75);
       const v = 0.26 + ny * 0.52;
       const halfU = 0.04 + ny * 0.36;
@@ -639,7 +768,7 @@
         y: pos.y,
         ny,
         nx,
-        r: 1.1 + Math.random() * 1.8,
+        r: 1.1 + Math.random() * 1.7,
         phase: Math.random() * Math.PI * 2,
         hueMix: Math.random(),
       });
@@ -699,6 +828,7 @@
         size,
         angle: (Math.random() - 0.5) * 0.05,
         angularVel: 0,
+        lastDeg: 999,
         phase: Math.random() * Math.PI * 2,
       };
 
@@ -868,8 +998,8 @@
       c.fill();
     }
 
-    // 4. Crisp powdery snow micro-grain (1,600+ fine crystalline snow particles!)
-    for (let i = 0; i < 1600; i++) {
+    // 4. Crisp powdery snow micro-grain (900 fine crystalline snow particles — fast setup!)
+    for (let i = 0; i < 900; i++) {
       const gx = w * (0.1 + Math.random() * 0.8);
       const gy = h * (0.16 + Math.random() * 0.72);
       const gr = 0.55 + Math.random() * 1.45;
@@ -971,10 +1101,11 @@
 
     const c = snowScratchCtx;
     const brushR = Math.max(26, closeup.canvasW * 0.085);
+    const brushD = brushR * 2;
     const dx = x - prevX;
     const dy = y - prevY;
     const dist = Math.hypot(dx, dy);
-    const steps = Math.max(1, Math.ceil(dist / 6));
+    const steps = Math.max(1, Math.ceil(dist / 8));
 
     c.save();
     c.globalCompositeOperation = "destination-out";
@@ -984,25 +1115,20 @@
       const ix = prevX + dx * t;
       const iy = prevY + dy * t;
 
-      // Main powdery brush core
-      const g = c.createRadialGradient(ix, iy, brushR * 0.42, ix, iy, brushR);
-      g.addColorStop(0, "rgba(0, 0, 0, 1)");
-      g.addColorStop(0.75, "rgba(0, 0, 0, 0.88)");
-      g.addColorStop(1, "rgba(0, 0, 0, 0)");
-      c.fillStyle = g;
-      c.beginPath();
-      c.arc(ix, iy, brushR, 0, Math.PI * 2);
-      c.fill();
+      // Ultra-fast pre-baked soft powdery brush stamp (zero gradient allocations!)
+      c.drawImage(snowBrushCanvas, ix - brushR, iy - brushR, brushD, brushD);
 
-      // Organic irregular powdery crumbs along the wiped edge (looks like disturbed snow!)
-      c.fillStyle = "rgba(0, 0, 0, 0.72)";
-      for (let k = 0; k < 4; k++) {
-        const a = Math.random() * Math.PI * 2;
-        const rOff = brushR * (0.65 + Math.random() * 0.48);
-        const nibR = 2.5 + Math.random() * 5.2;
-        c.beginPath();
-        c.arc(ix + Math.cos(a) * rOff, iy + Math.sin(a) * rOff, nibR, 0, Math.PI * 2);
-        c.fill();
+      // Organic irregular powdery crumbs along the wiped edge
+      if (s % 2 === 0) {
+        c.fillStyle = "rgba(0, 0, 0, 0.72)";
+        for (let k = 0; k < 3; k++) {
+          const a = Math.random() * Math.PI * 2;
+          const rOff = brushR * (0.65 + Math.random() * 0.45);
+          const nibR = 2.5 + Math.random() * 4.8;
+          c.beginPath();
+          c.arc(ix + Math.cos(a) * rOff, iy + Math.sin(a) * rOff, nibR, 0, Math.PI * 2);
+          c.fill();
+        }
       }
 
       // Update wipe-progress grid points
@@ -1081,13 +1207,11 @@
     const curX = closeup.sourceX + (closeup.targetX - closeup.sourceX) * eased;
     const curY = closeup.sourceY + (closeup.targetY - closeup.sourceY) * eased;
 
-    // 3. Background scene locked mathematically to (sourceX, sourceY) so it stays aligned under the heart
+    // 3. Background scene locked mathematically to (sourceX, sourceY) — pure GPU transform + pre-baked bokeh blend!
     const camTx = curX - closeup.sourceX * zoom;
     const camTy = curY - closeup.sourceY * zoom;
-    const blurPx = eased * 7.2;
-    const bright = 1 - eased * 0.42;
     sceneStage.style.transform = `translate3d(${camTx.toFixed(2)}px, ${camTy.toFixed(2)}px, 0px) scale(${zoom.toFixed(4)})`;
-    sceneStage.style.filter = `blur(${blurPx.toFixed(2)}px) brightness(${bright.toFixed(3)})`;
+    bokehAlpha = eased;
 
     // 4. Target close-up heart grows exponentially from exact ornament size -> 1.0 with zero rotation/distortion
     const heartScale = closeup.startScale * Math.pow(1 / closeup.startScale, eased);
@@ -1132,8 +1256,8 @@
       if (rawT >= 1) {
         closeup.camMode = "idle";
         closeup.camProgress = 0;
+        bokehAlpha = 0;
         sceneStage.style.transform = "translate3d(0px, 0px, 0px) scale(1)";
-        sceneStage.style.filter = "blur(0px) brightness(1)";
         closeupHeartWrap.style.transform = "";
         appShell.classList.remove("is-zoomed");
         closeupOverlay.classList.remove("is-interactive");
@@ -1381,7 +1505,7 @@
     oc.fillText(text, off.width * 0.5, off.height * 0.5);
 
     const imgData = oc.getImageData(0, 0, off.width, off.height).data;
-    const step = Math.max(2.8, Math.min(3.6, width / 118));
+    const step = Math.max(3.4, Math.min(4.2, width / 102));
     const pts = [];
     const offsetY = centerY - off.height * 0.5;
 
@@ -1819,8 +1943,8 @@
 
         // Shed occasional delicate falling ember micro-sparkles from the glowing letters!
         ws.shedCooldown -= dt;
-        if (ws.shedCooldown <= 0 && finale.sparks.length < 320) {
-          ws.shedCooldown = 1.4 + Math.random() * 2.8;
+        if (ws.shedCooldown <= 0 && finale.sparks.length < 210) {
+          ws.shedCooldown = 1.8 + Math.random() * 3.2;
           finale.sparks.push({
             x: ws.x,
             y: ws.y,
@@ -1868,18 +1992,12 @@
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
 
-    // 1. Soft sky illumination flash on firework detonations
+    // 1. Soft sky illumination flash on firework detonations (pre-baked sprite)
     for (const fl of finale.flashes) {
-      const a = Math.pow(1 - fl.life / fl.maxLife, 1.8) * 0.34 * fadeOut;
-      const g = ctx.createRadialGradient(fl.x, fl.y, 4, fl.x, fl.y, fl.r);
-      g.addColorStop(0, "#ffffff");
-      g.addColorStop(0.35, fl.color);
-      g.addColorStop(1, "rgba(0,0,0,0)");
+      const a = Math.pow(1 - fl.life / fl.maxLife, 1.8) * 0.36 * fadeOut;
+      const sprite = getSparkSprite(fl.color);
       ctx.globalAlpha = a;
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.drawImage(sprite, fl.x - fl.r, fl.y - fl.r, fl.r * 2, fl.r * 2);
     }
 
     // 2. Ascending glowing rocket trails
@@ -1899,54 +2017,29 @@
       ctx.fill();
     }
 
-    // 3. Sparkling firework-formed Cyrillic letters (live shimmering embers!)
+    // 3. Sparkling firework-formed Cyrillic letters (ultra-fast pre-baked glow sprites — zero gradient allocs!)
     for (const ws of finale.wordSparks) {
-      const twinkle = 0.72 + 0.28 * Math.sin(t * 7.5 + ws.twinklePhase);
-      const burstGlow = ws.age < 0.35 ? 1.5 : 1.0;
+      const twinkle = 0.74 + 0.26 * Math.sin(t * 7.5 + ws.twinklePhase);
+      const burstGlow = ws.age < 0.35 ? 1.45 : 1.0;
       const alpha = twinkle * fadeOut;
+      const rad = ws.size * 2.8 * burstGlow;
+      const sprite = getSparkSprite(ws.color);
 
-      // Subtle glowing halo around each spark letter dot
-      const rad = ws.size * 2.55 * burstGlow;
-      const glow = ctx.createRadialGradient(ws.x, ws.y, 0.2, ws.x, ws.y, rad);
-      glow.addColorStop(0, "#ffffff");
-      glow.addColorStop(0.38, ws.color);
-      glow.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.globalAlpha = alpha * 0.78;
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(ws.x, ws.y, rad, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Crisp bright diamond-white ember pinpoint
-      ctx.globalAlpha = Math.min(1, alpha * 1.05);
-      ctx.fillStyle = "#ffffff";
-      ctx.beginPath();
-      ctx.arc(ws.x, ws.y, Math.max(1.0, ws.size * 0.56), 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = Math.min(1, alpha * 0.94);
+      ctx.drawImage(sprite, ws.x - rad, ws.y - rad, rad * 2, rad * 2);
     }
 
-    // 4. Celebratory firework bursts & trailing embers
+    // 4. Celebratory firework bursts & trailing embers (pre-baked glow sprites!)
     for (const s of finale.sparks) {
       const norm = s.life / s.maxLife;
       const fade = Math.pow(1 - norm, 1.35) * fadeOut;
       const twinkle = norm > 0.42 ? 0.52 + 0.48 * Math.sin(t * 24 + s.twinklePhase) : 1;
       const alpha = fade * twinkle;
+      const rad = s.size * 3.2;
+      const sprite = getSparkSprite(s.color);
 
-      const glow = ctx.createRadialGradient(s.x, s.y, 0.2, s.x, s.y, s.size * 3.1);
-      glow.addColorStop(0, "#ffffff");
-      glow.addColorStop(0.28, s.color);
-      glow.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.globalAlpha = alpha * 0.92;
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.size * 3.1, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.globalAlpha = Math.min(1, alpha * 1.15);
-      ctx.fillStyle = "#ffffff";
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, Math.max(1.1, s.size * 0.55), 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = Math.min(1, alpha * 0.98);
+      ctx.drawImage(sprite, s.x - rad, s.y - rad, rad * 2, rad * 2);
     }
     ctx.restore();
 
@@ -2157,68 +2250,49 @@
       ctx.restore();
     }
 
-    // Draw the foreground tree scene with smooth camera tilt-up pan
+    // Draw the pre-baked foreground tree scene (zero per-frame blur!)
     ctx.save();
-    ctx.translate(width * 0.5, height * 0.5 + panY);
-    ctx.scale(panScale, panScale);
-    ctx.translate(-width * 0.5, -height * 0.5);
+    ctx.translate(0, panY);
 
-    if (sceneImgReady) {
-      const imgToDraw = panY > 0.5 && featheredReady ? featheredSceneCanvas : sceneImg;
-      if (drawRect.x > 0 || drawRect.y > 0) {
+    if (cachesReady) {
+      const baseLayer = panY > 0.5 ? featheredSceneCache : sharpSceneCache;
+      ctx.drawImage(baseLayer, 0, 0, width, height);
+
+      // Smooth GPU-fast pre-baked depth-of-field bokeh crossfade during heart zoom-in!
+      if (bokehAlpha > 0.01) {
         ctx.save();
-        const coverScale = Math.max(width / sceneImg.naturalWidth, height / sceneImg.naturalHeight);
-        const cw = sceneImg.naturalWidth * coverScale;
-        const ch = sceneImg.naturalHeight * coverScale;
-        ctx.filter = "blur(18px) brightness(0.82)";
-        ctx.drawImage(imgToDraw, (width - cw) * 0.5, (height - ch) * 0.5, cw, ch);
+        ctx.globalAlpha = bokehAlpha;
+        ctx.drawImage(bokehSceneCache, 0, 0, width, height);
         ctx.restore();
       }
-      ctx.drawImage(imgToDraw, drawRect.x, drawRect.y, drawRect.w, drawRect.h);
     }
 
-    ctx.save();
-    ctx.globalCompositeOperation = "screen";
-    const ax1 = width * (0.28 + 0.14 * Math.sin(t * 0.28));
-    const ay1 = drawRect.y + drawRect.h * 0.22;
-    const g1 = ctx.createRadialGradient(ax1, ay1, 8, ax1, ay1, drawRect.w * 0.72);
-    g1.addColorStop(0, MOOD.auroraA);
-    g1.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = g1;
-    ctx.fillRect(0, -height, width, height * 1.65);
+    // Skip subtle sky/moon/star halos while fully zoomed into close-up heart (invisible behind bokeh)
+    if (bokehAlpha < 0.92) {
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.globalAlpha = 1 - bokehAlpha * 0.85;
 
-    const ax2 = width * (0.74 + 0.12 * Math.cos(t * 0.24));
-    const ay2 = drawRect.y + drawRect.h * 0.3;
-    const g2 = ctx.createRadialGradient(ax2, ay2, 8, ax2, ay2, drawRect.w * 0.65);
-    g2.addColorStop(0, MOOD.auroraB);
-    g2.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = g2;
-    ctx.fillRect(0, -height, width, height * 1.65);
+      const ax1 = width * (0.28 + 0.14 * Math.sin(t * 0.28));
+      const ay1 = drawRect.y + drawRect.h * 0.22;
+      const r1 = drawRect.w * 0.72;
+      ctx.drawImage(GLOW_SPRITES.auroraA, ax1 - r1, ay1 - r1, r1 * 2, r1 * 2);
 
-    const moonPos = uvToScreen(MOON_UV.u, MOON_UV.v);
-    const moonPulse = 1 + 0.06 * Math.sin(t * 1.15);
-    const moonR = drawRect.w * 0.28 * moonPulse;
-    const mGrad = ctx.createRadialGradient(moonPos.x, moonPos.y, moonR * 0.2, moonPos.x, moonPos.y, moonR);
-    mGrad.addColorStop(0, MOOD.moonHalo);
-    mGrad.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = mGrad;
-    ctx.beginPath();
-    ctx.arc(moonPos.x, moonPos.y, moonR, 0, Math.PI * 2);
-    ctx.fill();
+      const ax2 = width * (0.74 + 0.12 * Math.cos(t * 0.24));
+      const ay2 = drawRect.y + drawRect.h * 0.3;
+      const r2 = drawRect.w * 0.65;
+      ctx.drawImage(GLOW_SPRITES.auroraB, ax2 - r2, ay2 - r2, r2 * 2, r2 * 2);
 
-    const starPos = uvToScreen(STAR_UV.u, STAR_UV.v);
-    const starWave = shimmerWave.active && shimmerWave.progress > 0.75 ? 0.45 : 0;
-    const starPulse = 1 + 0.1 * Math.sin(t * 2.5) + starWave;
-    const starR = drawRect.w * 0.14 * starPulse;
-    const sGrad = ctx.createRadialGradient(starPos.x, starPos.y, 2, starPos.x, starPos.y, starR);
-    sGrad.addColorStop(0, "rgba(255, 250, 200, 0.72)");
-    sGrad.addColorStop(0.42, "rgba(255, 212, 118, 0.3)");
-    sGrad.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = sGrad;
-    ctx.beginPath();
-    ctx.arc(starPos.x, starPos.y, starR, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+      const moonPos = uvToScreen(MOON_UV.u, MOON_UV.v);
+      const moonR = drawRect.w * 0.28 * (1 + 0.06 * Math.sin(t * 1.15));
+      ctx.drawImage(GLOW_SPRITES.moonHalo, moonPos.x - moonR, moonPos.y - moonR, moonR * 2, moonR * 2);
+
+      const starPos = uvToScreen(STAR_UV.u, STAR_UV.v);
+      const starWave = shimmerWave.active && shimmerWave.progress > 0.75 ? 0.45 : 0;
+      const starR = drawRect.w * 0.14 * (1 + 0.1 * Math.sin(t * 2.5) + starWave);
+      ctx.drawImage(GLOW_SPRITES.starHalo, starPos.x - starR, starPos.y - starR, starR * 2, starR * 2);
+      ctx.restore();
+    }
 
     ctx.restore(); // end panY translate
 
@@ -2228,16 +2302,17 @@
   }
 
   function drawLiveShimmerAndLights(t) {
+    if (bokehAlpha >= 0.96) return; // Hidden behind close-up heart & bokeh — save 100% work!
     ctx.save();
-    ctx.translate(width * 0.5, height * 0.5 + finale.panOffsetY);
-    ctx.scale(finale.panScale, finale.panScale);
-    ctx.translate(-width * 0.5, -height * 0.5);
+    ctx.translate(0, finale.panOffsetY);
     ctx.globalCompositeOperation = "lighter";
+    const vis = 1 - bokehAlpha * 0.9;
+
     for (const p of treeSparkles) {
       const waveDist = shimmerWave.active ? Math.abs((1 - p.ny) - shimmerWave.progress) : 1;
       const waveBoost = shimmerWave.active ? Math.max(0, 1 - waveDist * 3.8) : 0;
       const band = 0.5 + 0.5 * Math.sin(t * 1.95 - p.ny * 6.0 + p.nx * 2.0 + p.phase);
-      const alpha = 0.06 + 0.42 * Math.pow(band, 3.6) + 0.62 * waveBoost;
+      const alpha = (0.06 + 0.42 * Math.pow(band, 3.6) + 0.62 * waveBoost) * vis;
       if (alpha < 0.12) continue;
 
       const col = mixRGB(MOOD.shimmerA, MOOD.shimmerB, 0.5 + 0.5 * Math.sin(t * 1.15 + p.hueMix * 6.28));
@@ -2251,19 +2326,10 @@
       const tw = 0.45 + 0.55 * Math.sin(t * b.speed + b.phase);
       const waveDist = shimmerWave.active ? Math.abs((1 - b.ny) - shimmerWave.progress) : 1;
       const waveBoost = shimmerWave.active ? Math.max(0, 1 - waveDist * 3.6) : 0;
-      const rad = b.r * (0.9 + 0.35 * tw + 0.55 * waveBoost);
+      const rad = b.r * (0.9 + 0.35 * tw + 0.55 * waveBoost) * 4.5;
 
-      const halo = ctx.createRadialGradient(b.x, b.y, 0.4, b.x, b.y, rad * 4.5);
-      halo.addColorStop(0, "rgba(255, 252, 232, 0.92)");
-      halo.addColorStop(0.28, MOOD.bulbGlow);
-      halo.addColorStop(0.62, MOOD.bulbRim);
-      halo.addColorStop(1, "rgba(0,0,0,0)");
-
-      ctx.globalAlpha = Math.min(0.95, 0.36 + 0.38 * tw + 0.36 * waveBoost);
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(b.x, b.y, rad * 4.5, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = Math.min(0.95, (0.36 + 0.38 * tw + 0.36 * waveBoost) * vis);
+      ctx.drawImage(GLOW_SPRITES.bulb, b.x - rad, b.y - rad, rad * 2, rad * 2);
     }
     ctx.restore();
   }
@@ -2351,6 +2417,8 @@
   }
 
   function updateOrnamentPhysics(dt, t) {
+    // Skip DOM ornament updates while zoomed into close-up heart or watching the sky finale
+    if (closeup.camMode === "holding" || finale.mode === "active") return;
     for (const item of ornamentItems) {
       const breeze = Math.sin(t * 1.2 + item.phase) * 0.038;
       const spring = -18 * (item.angle - breeze);
@@ -2359,12 +2427,21 @@
       item.angle += item.angularVel * dt;
 
       const deg = (item.angle * 180) / Math.PI;
-      item.el.style.transform = `rotate(${deg.toFixed(2)}deg)`;
+      if (Math.abs(deg - item.lastDeg) >= 0.12) {
+        item.lastDeg = deg;
+        item.el.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+      }
     }
   }
 
   let prevTime = performance.now();
   function animate(now) {
+    requestAnimationFrame(animate);
+    if (document.hidden) {
+      prevTime = now;
+      return;
+    }
+
     const dt = Math.min(0.05, (now - prevTime) / 1000);
     prevTime = now;
     const t = now / 1000;
@@ -2374,17 +2451,21 @@
       if (shimmerWave.progress > 1.35) shimmerWave.active = false;
     }
 
+    const wasHolding = closeup.camMode === "holding";
     updateGrandFinale(now, dt);
-    drawSceneArtwork(t);
-    drawLiveShimmerAndLights(t);
-    drawFireworks(t);
-    updateAndDrawSnow(dt, t);
-    updateAndDrawParticles(dt);
-    updateOrnamentPhysics(dt, t);
     updateCinematicCamera(now);
-    updateAndDrawCloseupFx(dt);
 
-    requestAnimationFrame(animate);
+    // While holding steady on a close-up snow heart, skip heavy full-screen background redraws!
+    if (!wasHolding || closeup.camMode !== "holding") {
+      drawSceneArtwork(t);
+      drawLiveShimmerAndLights(t);
+      drawFireworks(t);
+      updateAndDrawSnow(dt, t);
+      updateAndDrawParticles(dt);
+      updateOrnamentPhysics(dt, t);
+    }
+
+    updateAndDrawCloseupFx(dt);
   }
 
   // =========================================================
